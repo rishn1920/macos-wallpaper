@@ -48,7 +48,15 @@ public enum Wallpaper {
 
 	Note: This workaround is only needed on macOS versions prior to macOS 26. On macOS 26+, the database schema may have changed or may not exist, and NSWorkspace.shared.desktopImageURL appears to return proper file paths.
 	*/
-	private static func getFromDirectory(_ url: URL) throws -> URL {
+	private static func imageURL(for image: String, in directory: URL) -> URL {
+		if image.hasPrefix("/") {
+			return URL(fileURLWithPath: image)
+		}
+
+		return directory.appendingPathComponent(image, isDirectory: false)
+	}
+
+	private static func getFromDirectory(_ url: URL, screen: NSScreen) throws -> URL {
 		// On macOS 26+, skip the database workaround as it may not be available
 		// and the underlying bug appears to be fixed
 		if #available(macOS 26, *) {
@@ -63,25 +71,51 @@ public enum Wallpaper {
 		let rowID = Expression<Int64>("rowid")
 
 		let db = try Connection(dbURL.path)
+
+		if let displayUUID = screen.displayUUID {
+			let query = """
+				SELECT data.value
+				FROM preferences
+				JOIN data ON preferences.data_id = data.ROWID
+				JOIN pictures ON preferences.picture_id = pictures.ROWID
+				LEFT JOIN displays ON pictures.display_id = displays.ROWID
+				WHERE preferences.key = 1
+					AND (displays.display_uuid = ? OR pictures.display_id IS NULL)
+				ORDER BY
+					pictures.display_id IS NULL,
+					pictures.space_id IS NULL,
+					pictures.ROWID DESC,
+					preferences.ROWID DESC
+				LIMIT 1
+				"""
+
+			if let image = try db.scalar(query, displayUUID) as? String {
+				return imageURL(for: image, in: url)
+			}
+		}
+
 		let maxID = try db.scalar(table.select(rowID.max))!
 		let query = table.select(column).filter(rowID == maxID)
 		let image = try db.pluck(query)!.get(column)
 
-		return url.appendingPathComponent(image, isDirectory: false)
+		return imageURL(for: image, in: url)
 	}
 
 	/**
 	Get the current wallpapers.
 	*/
 	public static func get(screen: Screen = .all) throws -> [URL] {
-		let wallpaperURLs = screen.nsScreens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0) }
-		return wallpaperURLs.map { url in
+		screen.nsScreens.compactMap { nsScreen in
+			guard let url = NSWorkspace.shared.desktopImageURL(for: nsScreen) else {
+				return nil
+			}
+
 			if url.isDirectory {
 				// Try to get specific image from directory, fall back to directory if it fails (e.g., in sandbox)
-				return (try? getFromDirectory(url)) ?? url
-			} else {
-				return url
+				return (try? getFromDirectory(url, screen: nsScreen)) ?? url
 			}
+
+			return url
 		}
 	}
 
@@ -120,15 +154,8 @@ public enum Wallpaper {
 		var shouldSleep = false
 		let currentImages = try get(screen: screen)
 
-		guard currentImages.count == screen.nsScreens.count else {
-			// Per-screen state can disagree with the requested screen list; don't index blindly.
-			return
-		}
-
 		for (index, nsScreen) in screen.nsScreens.enumerated() {
-			// Compare standardized URLs: symlinked/aliased paths otherwise defeat the == check
-			// and skip the refresh needed when a file changes at the same path.
-			if image.standardizedFileURL == currentImages[index].standardizedFileURL {
+			if image == currentImages[index] {
 				shouldSleep = true
 				try NSWorkspace.shared.setDesktopImageURL(URL(fileURLWithPath: ""), for: nsScreen, options: [:])
 			}
