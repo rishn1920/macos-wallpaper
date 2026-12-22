@@ -120,8 +120,15 @@ public enum Wallpaper {
 		var shouldSleep = false
 		let currentImages = try get(screen: screen)
 
+		guard currentImages.count == screen.nsScreens.count else {
+			// Per-screen state can disagree with the requested screen list; don't index blindly.
+			return
+		}
+
 		for (index, nsScreen) in screen.nsScreens.enumerated() {
-			if image == currentImages[index] {
+			// Compare standardized URLs: symlinked/aliased paths otherwise defeat the == check
+			// and skip the refresh needed when a file changes at the same path.
+			if image.standardizedFileURL == currentImages[index].standardizedFileURL {
 				shouldSleep = true
 				try NSWorkspace.shared.setDesktopImageURL(URL(fileURLWithPath: ""), for: nsScreen, options: [:])
 			}
